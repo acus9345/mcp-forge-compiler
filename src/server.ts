@@ -54,12 +54,12 @@ export async function introspectLocalBinary(binaryName: string): Promise<ParsedC
       timeout: 5000,
       env: createSanitizedEnv()
     });
-    const combined = (stdout || stderr || '').trim();
+    const combined = [stdout, stderr].filter(Boolean).join('\n').trim();
     return parseCliHelp(binaryName, combined);
   } catch (err: unknown) {
     // Many CLI tools exit with code 1 or 2 on --help but still print help text to stdout/stderr
     const execErr = err as { stdout?: string; stderr?: string; message?: string };
-    const fallbackOutput = (execErr.stdout || execErr.stderr || '').trim();
+    const fallbackOutput = [execErr.stdout, execErr.stderr].filter(Boolean).join('\n').trim();
     if (fallbackOutput.length > 20) {
       return parseCliHelp(binaryName, fallbackOutput);
     }

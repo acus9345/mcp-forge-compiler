@@ -88,7 +88,7 @@ const SENSITIVE_PATH_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
   { label: '/etc/shadow', pattern: /\/etc\/shadow(?=$|[\s'"/:;])/i },
   { label: '/etc/sudoers', pattern: /\/etc\/sudoers(?=$|[\s'"/:;])/i },
   { label: '/root', pattern: /(?:^|[\s'"=:])\/root(?=$|[/\s'":;])/i },
-  { label: '/.ssh', pattern: /\/\.ssh(?=$|[/\s'":;])/i },
+  { label: '/.ssh', pattern: /(?:^|[\/\s'"=:])\.ssh(?=$|[/\s'":;])/i },
   { label: '.ssh/id_rsa', pattern: /\.ssh\/id_rsa(?=$|[\s'"/:;.])/i },
   { label: '.ssh/id_ed25519', pattern: /\.ssh\/id_ed25519(?=$|[\s'"/:;.])/i },
   { label: '.aws/credentials', pattern: /\.aws\/credentials(?=$|[\s'"/:;])/i },
@@ -97,7 +97,11 @@ const SENSITIVE_PATH_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
 ];
 
 function isWindowsDriveOrUnc(p: string): boolean {
-  return /^[a-zA-Z]:/.test(p) || p.startsWith('\\\\') || /^\\[^\\]*[\\/]/.test(p);
+  return /^[a-zA-Z]:/.test(p) || p === '\\' || p.startsWith('\\\\') || /^\\[^\\]*[\\/]/.test(p);
+}
+
+function isTildeHomePath(p: string): boolean {
+  return /^~[a-zA-Z0-9_.-]*(?:[\\/]|$)/.test(p);
 }
 
 function isRelativeEscape(rel: string): boolean {
@@ -119,9 +123,17 @@ function extractPathCandidates(token: string): string[] {
   } else if (/^-[a-zA-Z]/.test(token) && token.length > 2 && !token.startsWith('--')) {
     // Handle attached short option value such as -C../../etc or -C/etc
     const attached = token.slice(2);
-    if (attached.includes('..') || attached.startsWith('/') || attached.startsWith('~') || isWindowsDriveOrUnc(attached)) {
+    if (
+      attached.includes('..') ||
+      attached.startsWith('/') ||
+      isTildeHomePath(attached) ||
+      isWindowsDriveOrUnc(attached)
+    ) {
       candidates.push(attached);
     }
+  } else if (eqIndex > 0 && /^[a-zA-Z0-9_.-]+$/.test(token.slice(0, eqIndex))) {
+    const val = token.slice(eqIndex + 1);
+    if (val) candidates.push(val);
   } else {
     candidates.push(token);
   }
@@ -241,17 +253,14 @@ export function auditCommandExecution(
     if (mergedPolicy.allowedWorkingDir) {
       const resolvedRoot = path.resolve(mergedPolicy.allowedWorkingDir);
       for (const candidate of extractPathCandidates(token)) {
+        const isHomeEscape = isTildeHomePath(candidate);
         const looksLikePath =
           candidate.includes('..') ||
           candidate.startsWith('/') ||
-          candidate === '~' ||
-          candidate.startsWith('~/') ||
-          candidate.startsWith('~\\') ||
+          isHomeEscape ||
           isWindowsDriveOrUnc(candidate);
         if (!looksLikePath) continue;
 
-        const isHomeEscape =
-          candidate === '~' || candidate.startsWith('~/') || candidate.startsWith('~\\');
         const isCrossPlatformRoot =
           isWindowsDriveOrUnc(candidate) && !isWindowsDriveOrUnc(resolvedRoot);
 

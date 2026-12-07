@@ -70,11 +70,15 @@ export function inferOptionType(argName?: string, description: string = ''): {
     }
   }
 
-  // Extract default value if present: [default: 10] or (default: "utf8")
+  // Extract default value if present: [default: 10], (default: "utf8"), or Cobra (default -1)
   let defaultValue: string | number | boolean | undefined;
-  const defaultMatch = description.match(/(?:\[default:\s*([^\]]+)\]|\(default:\s*([^)]+)\))/i);
+  const defaultMatch = description.match(
+    /(?:\[default:\s*([^\]]+)\]|\(default:\s*([^)]+)\)|\(default\s+("[^"]*"|'[^']*'|[^\s)]+)\))/i
+  );
   if (defaultMatch) {
-    const rawDef = (defaultMatch[1] || defaultMatch[2]).trim().replace(/^["']|["']$/g, '');
+    const rawDef = (defaultMatch[1] || defaultMatch[2] || defaultMatch[3])
+      .trim()
+      .replace(/^["']|["']$/g, '');
     if (rawDef === 'true') defaultValue = true;
     else if (rawDef === 'false') defaultValue = false;
     else if (!Number.isNaN(Number(rawDef)) && rawDef !== '') defaultValue = Number(rawDef);
@@ -83,7 +87,8 @@ export function inferOptionType(argName?: string, description: string = ''): {
 
   // Check repeatable / array hints
   if (
-    cleanedArg.endsWith('...') ||
+    (cleanedArg !== '...' && cleanedArg.endsWith('...')) ||
+    /^(?:strings|stringArray|stringSlice)$/i.test(cleanedArg) ||
     /\b(multiple|repeatable|comma-separated|list of)\b/i.test(description)
   ) {
     return { type: 'array', enumValues };
@@ -92,14 +97,19 @@ export function inferOptionType(argName?: string, description: string = ''): {
   // Check numeric hints
   if (
     NUMBER_ARG_PATTERNS.test(cleanedArg) ||
-    /\b(number of|maximum number|port number|timeout in|in milliseconds|in seconds|integer)\b/i.test(
+    /^(?:int|int32|int64|uint|uint32|uint64|float|float32|float64)$/i.test(cleanedArg) ||
+    /\b(number of|maximum number|port number|timeout in|in milliseconds|in microseconds|in seconds|integer)\b/i.test(
       description
     )
   ) {
     return { type: 'number', defaultValue: typeof defaultValue === 'number' ? defaultValue : undefined };
   }
 
-  return { type: 'string', enumValues, defaultValue };
+  return {
+    type: 'string',
+    enumValues,
+    defaultValue: defaultValue !== undefined ? String(defaultValue) : undefined
+  };
 }
 
 /**
@@ -147,17 +157,22 @@ export function parseCliHelp(binaryName: string, helpText: string): ParsedCliSpe
 
   // Shared flag + optional argument header pattern:
   // Supports short+long (-f, --flag), long-only (--flag, --[no-]flag), short-only (-C <path>, -v),
-  // and value placeholders (<VAL>, <GLOB>..., [VAL], VALUE, [=VAL]).
+  // GNU/Node =value / =..., Cobra lowercase types (--as string, --grace-period int),
+  // and value placeholders (<VAL>, <GLOB>..., [HOST/]OWNER/REPO, [VAL], VALUE, [=VAL]).
   const flagCore =
     '(?:(-[a-zA-Z0-9?])(?:\\s*,\\s*|\\s+)(--(?:\\[no-\\])?[a-zA-Z0-9][a-zA-Z0-9_.-]*)|(--(?:\\[no-\\])?[a-zA-Z0-9][a-zA-Z0-9_.-]*)|(-[a-zA-Z0-9?]))';
-  const argCore =
-    '(?:(?:=| )((?:<[^>]+>|\\[[a-zA-Z0-9_.|<>-]+\\]|[A-Z0-9_|-]{2,})(?:\\.\\.\\.)?)|(\\[=[^\\]]+\\]))?';
+  const cobraTypes =
+    'strings|stringArray|stringSlice|string|int32|int64|int|uint32|uint64|uint|float32|float64|float|duration|count|bytesHex|bytesBase64|bytes|ipNet|ipMask|ip|mapStringString|cmd|mod';
+  const spaceArg = `(?:<[^>]+>|(?:\\[[a-zA-Z0-9_./|<>-]+\\])?[A-Z0-9_./|-]{2,}|\\[[a-zA-Z0-9_./|<>-]+\\]|${cobraTypes})(?:\\.\\.\\.)?`;
+  const argCore = `(?:=([^\\s]+)| (${spaceArg})|(\\[=[^\\]]+\\]))?`;
+  const optionIndent = '(?:\\s{1,12}|(?=--?[a-zA-Z?]))';
 
-  const optionLineRegex = new RegExp(`^\\s{1,12}${flagCore}${argCore}(?:\\s{2,}|\\t+)(.+)$`);
-  const optionHeaderOnlyRegex = new RegExp(`^\\s{1,12}${flagCore}${argCore}\\s*$`);
+  const optionLineRegex = new RegExp(`^${optionIndent}${flagCore}${argCore}(?:\\s{2,}|\\t+|\\s+:\\s+)(.+)$`);
+  const optionHeaderOnlyRegex = new RegExp(`^${optionIndent}${flagCore}${argCore}\\s*$`);
 
   // Subcommand line regex when inside a COMMANDS section:
   //   build, b     Compile the current package
+  //   auth:        Authenticate gh and git with GitHub
   const subcommandLineRegex =
     /^\s{1,12}([a-zA-Z0-9][a-zA-Z0-9_:-]*)(?:,\s*([a-zA-Z0-9_:-]+))?(?:\s{2,}|\t+)(.+)$/;
 
@@ -167,11 +182,24 @@ export function parseCliHelp(binaryName: string, helpText: string): ParsedCliSpe
     const longFlag = rawLong?.startsWith('--[no-]')
       ? `--${rawLong.slice('--[no-]'.length)}`
       : rawLong;
-    const rawArg = (m[5] || m[6])?.trim();
+    const rawArg = (m[5] || m[6] || m[7])?.trim();
     const argName = rawArg?.startsWith('[=')
       ? rawArg.slice(2, -1).trim()
       : rawArg;
     return { shortFlag, longFlag, argName };
+  };
+
+  const resolveOptionKey = (longFlag?: string, shortFlag?: string, argName?: string): string => {
+    const base = flagToPropertyKey(longFlag, shortFlag, argName);
+    if (!base || base === 'help' || base === 'version') return base;
+    if (!seenOptionKeys.has(base)) return base;
+    if (!longFlag && shortFlag) {
+      const casePreserved = shortFlag.replace(/^-+/, '').replace(/[^a-zA-Z0-9]+/g, '_');
+      if (casePreserved && !seenOptionKeys.has(casePreserved)) {
+        return casePreserved;
+      }
+    }
+    return base;
   };
 
   for (let i = 0; i < lines.length; i++) {
@@ -201,7 +229,12 @@ export function parseCliHelp(binaryName: string, helpText: string): ParsedCliSpe
       continue;
     }
 
-    if (/^(commands|subcommands|available commands|main commands|core commands|management commands|common commands|other commands|additional commands)[\s:]*$/i.test(trimmed)) {
+    if (
+      /^(commands|subcommands|available commands|main commands|core commands|management commands|common commands|other commands|additional commands|general commands|targeted commands)[\s:]*$/i.test(
+        trimmed
+      ) ||
+      /^these are common .*commands.*:$/i.test(trimmed)
+    ) {
       currentSection = 'commands';
       continue;
     }
@@ -211,12 +244,16 @@ export function parseCliHelp(binaryName: string, helpText: string): ParsedCliSpe
       continue;
     }
 
-    if (/^[A-Z][A-Z0-9\s_-]{2,}:$/.test(trimmed)) {
-      if (trimmed.toLowerCase().includes('option') || trimmed.toLowerCase().includes('flag')) {
+    if (
+      /^[A-Z][A-Z0-9\s_-]{2,}:$/.test(trimmed) ||
+      (!/^\s/.test(rawLine) && /^[A-Z][A-Z0-9\s_-]{2,}$/.test(trimmed))
+    ) {
+      const lowerHeader = trimmed.toLowerCase();
+      if (lowerHeader.includes('option') || lowerHeader.includes('flag')) {
         currentSection = 'options';
-      } else if (trimmed.toLowerCase().includes('command')) {
+      } else if (lowerHeader.includes('command')) {
         currentSection = 'commands';
-      } else if (trimmed.toLowerCase().includes('example')) {
+      } else if (lowerHeader.includes('example')) {
         currentSection = 'examples';
       } else {
         currentSection = 'other';
@@ -228,15 +265,27 @@ export function parseCliHelp(binaryName: string, helpText: string): ParsedCliSpe
     const optMatch = rawLine.match(optionLineRegex);
     if (optMatch) {
       const { shortFlag, longFlag, argName } = extractOptionParts(optMatch);
-      let desc = optMatch[7].trim();
+      let desc = optMatch[8].trim().replace(/^:\s*/, '');
+      const descStartCol = rawLine.indexOf(optMatch[8]);
+      const minContIndent = Math.max(6, Math.min(descStartCol, 14));
 
-      // Check if subsequent lines are deeply indented continuations
-      while (i + 1 < lines.length && /^\s{14,}\S/.test(lines[i + 1])) {
-        desc += ' ' + lines[i + 1].trim();
+      // Check if subsequent lines are indented continuations (not new option headers)
+      while (i + 1 < lines.length) {
+        const nextLine = lines[i + 1];
+        const indentMatch = nextLine.match(/^(\s+)\S/);
+        if (
+          !indentMatch ||
+          indentMatch[1].length < minContIndent ||
+          optionLineRegex.test(nextLine) ||
+          optionHeaderOnlyRegex.test(nextLine)
+        ) {
+          break;
+        }
+        desc += ' ' + nextLine.trim();
         i++;
       }
 
-      const name = flagToPropertyKey(longFlag, shortFlag, argName);
+      const name = resolveOptionKey(longFlag, shortFlag, argName);
       if (name && !seenOptionKeys.has(name) && name !== 'help' && name !== 'version') {
         seenOptionKeys.add(name);
         const inferred = inferOptionType(argName, desc);
@@ -256,17 +305,21 @@ export function parseCliHelp(binaryName: string, helpText: string): ParsedCliSpe
       continue;
     }
 
-    // Multi-line option where description is on the next line (common in clap / cargo / ripgrep)
+    // Multi-line option where description is on the next line (common in clap / cargo / ripgrep / node)
     const headerOnlyMatch = rawLine.match(optionHeaderOnlyRegex);
     if (headerOnlyMatch && i + 1 < lines.length && /^\s{6,}\S/.test(lines[i + 1])) {
       const { shortFlag, longFlag, argName } = extractOptionParts(headerOnlyMatch);
       let desc = lines[i + 1].trim();
       i++;
-      while (i + 1 < lines.length && /^\s{6,}\S/.test(lines[i + 1]) && !lines[i + 1].trim().startsWith('-')) {
+      while (
+        i + 1 < lines.length &&
+        /^\s{6,}\S/.test(lines[i + 1]) &&
+        !lines[i + 1].trim().startsWith('-')
+      ) {
         desc += ' ' + lines[i + 1].trim();
         i++;
       }
-      const name = flagToPropertyKey(longFlag, shortFlag, argName);
+      const name = resolveOptionKey(longFlag, shortFlag, argName);
       if (name && !seenOptionKeys.has(name) && name !== 'help' && name !== 'version') {
         seenOptionKeys.add(name);
         const inferred = inferOptionType(argName, desc);
@@ -296,10 +349,10 @@ export function parseCliHelp(binaryName: string, helpText: string): ParsedCliSpe
     if (currentSection === 'commands') {
       const cmdMatch = rawLine.match(subcommandLineRegex);
       if (cmdMatch && !cmdMatch[1].startsWith('-')) {
-        const cmdName = cmdMatch[1].trim();
-        const alias = cmdMatch[2]?.trim();
+        const cmdName = cmdMatch[1].trim().replace(/:+$/, '');
+        const alias = cmdMatch[2]?.trim().replace(/:+$/, '');
         const desc = cmdMatch[3].trim();
-        if (!seenSubcommands.has(cmdName) && cmdName !== 'help') {
+        if (cmdName && !seenSubcommands.has(cmdName) && cmdName !== 'help') {
           seenSubcommands.add(cmdName);
           subcommands.push({
             name: cmdName,
@@ -337,6 +390,27 @@ export function parseCliHelp(binaryName: string, helpText: string): ParsedCliSpe
   };
 }
 
+function buildOptionPropertyMap(spec: ParsedCliSpec): Map<ParsedCliOption, string> {
+  const map = new Map<ParsedCliOption, string>();
+  const used = new Set<string>(['positional_args', 'dry_run']);
+  if (spec.subcommands.length > 0) {
+    used.add('subcommand');
+  }
+
+  for (const opt of spec.options) {
+    let key = opt.name;
+    if (used.has(key)) {
+      key = `flag_${opt.name}`;
+      while (used.has(key)) {
+        key = `${key}_`;
+      }
+    }
+    used.add(key);
+    map.set(opt, key);
+  }
+  return map;
+}
+
 /**
  * Compiles a `ParsedCliSpec` into one or more Model Context Protocol (MCP) Tool Definitions.
  * Always adds a universal `positional_args` fallback array and a `dry_run` safety boolean.
@@ -344,6 +418,7 @@ export function parseCliHelp(binaryName: string, helpText: string): ParsedCliSpe
 export function compileToMcpTools(spec: ParsedCliSpec): McpToolDefinition[] {
   const properties: Record<string, McpJsonSchemaProperty> = {};
   const required: string[] = [];
+  const optionPropMap = buildOptionPropertyMap(spec);
 
   if (spec.subcommands.length > 0) {
     properties['subcommand'] = {
@@ -356,6 +431,7 @@ export function compileToMcpTools(spec: ParsedCliSpec): McpToolDefinition[] {
   }
 
   for (const opt of spec.options) {
+    const propKey = optionPropMap.get(opt) ?? opt.name;
     const flagLabel = [opt.shortFlag, opt.longFlag].filter(Boolean).join(', ');
     const riskTag =
       opt.riskLevel === 'destructive'
@@ -379,9 +455,9 @@ export function compileToMcpTools(spec: ParsedCliSpec): McpToolDefinition[] {
       prop.items = { type: 'string' };
     }
 
-    properties[opt.name] = prop;
+    properties[propKey] = prop;
     if (opt.required) {
-      required.push(opt.name);
+      required.push(propKey);
     }
   }
 
@@ -434,13 +510,15 @@ export function buildArgvFromToolInput(
   input: Record<string, unknown>
 ): string[] {
   const argv: string[] = [];
+  const optionPropMap = buildOptionPropertyMap(spec);
 
   if (typeof input.subcommand === 'string' && input.subcommand.trim() !== '') {
     argv.push(input.subcommand.trim());
   }
 
   for (const opt of spec.options) {
-    const val = input[opt.name];
+    const propKey = optionPropMap.get(opt) ?? opt.name;
+    const val = input[propKey];
     if (val === undefined || val === null || val === false) continue;
 
     const flag = opt.longFlag || opt.shortFlag;

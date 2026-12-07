@@ -8,6 +8,7 @@ import {
   auditCommandExecution,
   buildArgvFromToolInput,
   compileToMcpTools,
+  introspectLocalBinary,
   McpForgeServer,
   parseCliHelp,
   truncateCliOutput
@@ -388,4 +389,188 @@ test('CLI audit and serve honor --workspace and --max-tokens flags', async () =>
   serveProc.kill();
   const parsed = JSON.parse(responseLine) as { result?: { tools?: Array<{ name: string }> } };
   assert.equal(parsed.result?.tools?.length, 1);
+});
+
+test('parseCliHelp handles =... flags, Cobra lowercase types, git/gh subcommands, Python col-0 flags, and short-flag case collisions', () => {
+  const nodeStyle = `Usage: node [options]
+Options:
+  -e, --eval=...              evaluate script
+  --cpu-prof-interval=...     sampling interval in microseconds (default: 1000)
+`;
+  const nodeSpec = parseCliHelp('node', nodeStyle);
+  const evalOpt = nodeSpec.options.find((o) => o.name === 'eval');
+  assert.ok(evalOpt, 'Expected --eval=... to be parsed');
+  assert.equal(evalOpt.type, 'string');
+  const profOpt = nodeSpec.options.find((o) => o.name === 'cpu_prof_interval');
+  assert.ok(profOpt, 'Expected --cpu-prof-interval=... to be parsed');
+  assert.equal(profOpt.type, 'number');
+  assert.equal(profOpt.defaultValue, 1000);
+
+  const cobraStyle = `Usage:
+  kubectl [flags]
+
+Flags:
+      --as string              Username to impersonate
+  -f, --filename strings       Filename, directory, or URL
+      --grace-period int       Period of time in seconds (default -1)
+  -R, --repo [HOST/]OWNER/REPO   Select another repository
+`;
+  const cobraSpec = parseCliHelp('kubectl', cobraStyle);
+  assert.equal(cobraSpec.options.find((o) => o.name === 'as')?.type, 'string');
+  assert.equal(cobraSpec.options.find((o) => o.name === 'filename')?.type, 'array');
+  const graceOpt = cobraSpec.options.find((o) => o.name === 'grace_period');
+  assert.equal(graceOpt?.type, 'number');
+  assert.equal(graceOpt?.defaultValue, -1);
+  assert.equal(cobraSpec.options.find((o) => o.name === 'repo')?.argName, '[HOST/]OWNER/REPO');
+
+  const ghStyle = `USAGE
+  gh <command> <subcommand> [flags]
+
+CORE COMMANDS
+  auth:          Authenticate gh and git with GitHub
+  pr:            Manage pull requests
+
+HELP TOPICS
+  accessibility: Learn about accessibility
+  telemetry:     Information about telemetry
+
+EXAMPLES
+  $ gh pr list
+`;
+  const ghSpec = parseCliHelp('gh', ghStyle);
+  assert.deepEqual(
+    ghSpec.subcommands.map((s) => s.name),
+    ['auth', 'pr']
+  );
+
+  const gitRealStyle = `usage: git [-C <path>] <command> [<args>]
+
+These are common Git commands used in various situations:
+
+start a working area (see also: git help tutorial)
+   clone     Clone a repository into a new directory
+   init      Create an empty Git repository
+`;
+  const gitSpec = parseCliHelp('git', gitRealStyle);
+  assert.deepEqual(
+    gitSpec.subcommands.map((s) => s.name),
+    ['clone', 'init']
+  );
+
+  const pythonStyle = `usage: python [option]
+Options:
+-b     : issue warnings about bytes
+-B     : don't write .pyc files
+-c cmd : program passed in as string
+`;
+  const pySpec = parseCliHelp('python', pythonStyle);
+  assert.ok(pySpec.options.find((o) => o.name === 'b'));
+  assert.ok(pySpec.options.find((o) => o.name === 'B'));
+  assert.equal(pySpec.options.find((o) => o.name === 'c')?.type, 'string');
+});
+
+test('compileToMcpTools and buildArgvFromToolInput avoid reserved dry_run/positional_args collisions', () => {
+  const spec = parseCliHelp(
+    'kubectl',
+    `Usage: kubectl apply [OPTIONS]
+Commands:
+  apply     Apply a configuration
+Options:
+  --dry-run             Must be "none", "server", or "client"
+  --positional-args     Extra positional args flag
+`
+  );
+  const [tool] = compileToMcpTools(spec);
+  assert.ok(tool.inputSchema.properties.dry_run, 'Expected mcp-forge dry_run wrapper property');
+  assert.ok(tool.inputSchema.properties.flag_dry_run, 'Expected CLI --dry-run mapped to flag_dry_run');
+  assert.ok(tool.inputSchema.properties.flag_positional_args, 'Expected CLI --positional-args mapped to flag_positional_args');
+
+  const argvWithCliDryRun = buildArgvFromToolInput(spec, {
+    subcommand: 'apply',
+    flag_dry_run: true,
+    dry_run: false,
+    positional_args: ['manifest.yaml']
+  });
+  assert.deepEqual(argvWithCliDryRun, ['apply', '--dry-run', 'manifest.yaml']);
+
+  const argvPreviewOnly = buildArgvFromToolInput(spec, {
+    subcommand: 'apply',
+    dry_run: true,
+    positional_args: ['manifest.yaml']
+  });
+  assert.deepEqual(argvPreviewOnly, ['apply', 'manifest.yaml']);
+});
+
+test('auditCommandExecution blocks KEY=path traversal, tilde-user, bare backslash, and relative .ssh paths', () => {
+  const kvPosix = auditCommandExecution('env', ['OUT=/etc/hosts'], {
+    allowedWorkingDir: '/home/user/repo'
+  });
+  assert.equal(kvPosix.status, 'block');
+  assert.ok(kvPosix.violations.some((v) => v.ruleId === 'FW006_PATH_TRAVERSAL'));
+
+  const kvWin = auditCommandExecution('git', ['-c', 'core.fsmonitor=C:\\Windows\\System32\\evil.exe', 'status'], {
+    allowedWorkingDir: '/home/user/repo'
+  });
+  assert.equal(kvWin.status, 'block');
+  assert.ok(kvWin.violations.some((v) => v.ruleId === 'FW006_PATH_TRAVERSAL'));
+
+  const tildeUser = auditCommandExecution('rg', ['~root/secret'], {
+    allowedWorkingDir: '/home/user/repo'
+  });
+  assert.equal(tildeUser.status, 'block');
+  assert.ok(tildeUser.violations.some((v) => v.ruleId === 'FW006_PATH_TRAVERSAL'));
+
+  const bareBackslash = auditCommandExecution('rg', ['foo', '\\'], {
+    allowedWorkingDir: 'C:\\Users\\user\\repo'
+  });
+  assert.equal(bareBackslash.status, 'block');
+  assert.ok(bareBackslash.violations.some((v) => v.ruleId === 'FW006_PATH_TRAVERSAL'));
+
+  const safeRegex = auditCommandExecution('rg', ['\\d+', 'src/index.ts'], {
+    allowedWorkingDir: 'C:\\Users\\user\\repo'
+  });
+  assert.equal(safeRegex.status, 'allow');
+
+  const safeKv = auditCommandExecution('git', ['-c', 'user.name=Alice', 'status'], {
+    allowedWorkingDir: '/home/user/repo'
+  });
+  assert.equal(safeKv.status, 'allow');
+
+  const relSsh = auditCommandExecution('cat', ['.ssh/config']);
+  assert.equal(relSsh.status, 'block');
+  assert.ok(relSsh.violations.some((v) => v.ruleId === 'FW005_SENSITIVE_PATH'));
+});
+
+test('truncateCliOutput respects small budgets with diagnostics, avoids 0-lines on sliced multi-line, and scrubs hyphenated secrets', () => {
+  const smallBudgetLines = [
+    'HEADER',
+    ...Array.from({ length: 40 }, (_, i) =>
+      i === 20
+        ? `ERROR: ${'X'.repeat(180)} failed critically`
+        : `normal line ${i} payload data`
+    ),
+    'FOOTER'
+  ];
+  const smallOut = truncateCliOutput(smallBudgetLines.join('\n'), { maxTokens: 60 });
+  assert.equal(smallOut.truncated, true);
+  assert.ok(smallOut.finalEstimatedTokens <= 80, `Expected tokens <= 80, got ${smallOut.finalEstimatedTokens}`);
+
+  const twoLineHuge = ['HEADER', 'B'.repeat(2000)].join('\n');
+  const slicedOut = truncateCliOutput(twoLineHuge, { maxTokens: 100 });
+  assert.equal(slicedOut.truncated, true);
+  assert.ok(!slicedOut.content.includes('omitted 0 lines'), `Unexpected 'omitted 0 lines' in: ${slicedOut.content}`);
+
+  const secretOut = truncateCliOutput(
+    '--api-key=secret_value_123456 Bearer dGVzdDp0ZXN0dGVzdDp0ZXN0==',
+    { maxTokens: 200 }
+  );
+  assert.equal(secretOut.redactedSecretsCount, 2);
+  assert.ok(!secretOut.content.includes('secret_value_123456'));
+  assert.ok(!secretOut.content.includes('dGVzdDp0ZXN0dGVzdDp0ZXN0'));
+});
+
+test('introspectLocalBinary parses live node --help including =... flags', async () => {
+  const spec = await introspectLocalBinary(process.execPath);
+  assert.ok(spec.options.some((o) => o.name === 'eval'), 'Expected live node --help to include --eval');
+  assert.ok(spec.options.some((o) => o.name === 'check'), 'Expected live node --help to include --check');
 });

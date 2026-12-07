@@ -15,7 +15,7 @@ const SECRET_REDACTION_PATTERNS: Array<{ name: string; regex: RegExp }> = [
   },
   {
     name: 'Bearer Token',
-    regex: /Bearer\s+[A-Za-z0-9._~+/-]{20,}/gi
+    regex: /Bearer\s+[A-Za-z0-9._~+/-]{20,}=*/gi
   },
   {
     name: 'PEM Private Key',
@@ -23,7 +23,7 @@ const SECRET_REDACTION_PATTERNS: Array<{ name: string; regex: RegExp }> = [
   },
   {
     name: 'Generic Secret Assignment',
-    regex: /((?:api_key|apikey|secret|password|token|access_token)\s*[:=]\s*["']?)([A-Za-z0-9._~+/-]{12,})(["']?)/gi
+    regex: /((?:api[-_]?key|apikey|client[-_]?secret|secret|password|(?:access[-_]?|auth[-_]?|refresh[-_]?)?token)\s*[:=]\s*["']?)([A-Za-z0-9._~+/-]{12,}=*)(["']?)/gi
   }
 ];
 
@@ -114,6 +114,10 @@ export function truncateCliOutput(
   rawText: string,
   options: TruncatorOptions
 ): TruncatedOutput {
+  const safeMaxTokens =
+    Number.isFinite(options.maxTokens) && options.maxTokens > 0
+      ? Math.floor(options.maxTokens)
+      : 1;
   const rawHeadRatio = options.headRatio ?? 0.65;
   const headRatio = Math.min(0.9, Math.max(0.1, Number.isFinite(rawHeadRatio) ? rawHeadRatio : 0.65));
   const preserveDiagnosticLines = options.preserveDiagnosticLines ?? true;
@@ -130,7 +134,7 @@ export function truncateCliOutput(
   const originalLines = lines.length;
   const originalEstimatedTokens = estimateTokens(scrubbedText);
 
-  if (originalEstimatedTokens <= options.maxTokens) {
+  if (originalEstimatedTokens <= safeMaxTokens) {
     return {
       content: scrubbedText,
       originalBytes,
@@ -145,7 +149,7 @@ export function truncateCliOutput(
     };
   }
 
-  const maxChars = Math.max(120, options.maxTokens * 4);
+  const maxChars = Math.max(120, safeMaxTokens * 4);
   const bannerReserveChars = 170;
   const baseUsableChars = Math.max(80, maxChars - bannerReserveChars);
 
@@ -172,16 +176,22 @@ export function truncateCliOutput(
   const diagnosticLines: string[] = [];
   const maxDiagnosticLines = 8;
   const maxDiagnosticBudget = Math.floor(baseUsableChars * 0.45);
+  const diagHeaderFooterChars = 95;
   let diagnosticChars = 0;
-  if (preserveDiagnosticLines && estTailStart >= estHeadEnd) {
-    const diagHeaderFooterChars = 95;
+  if (
+    preserveDiagnosticLines &&
+    estTailStart >= estHeadEnd &&
+    maxDiagnosticBudget > diagHeaderFooterChars + 24
+  ) {
     for (let i = estHeadEnd; i <= estTailStart; i++) {
       if (DIAGNOSTIC_LINE_REGEX.test(lines[i])) {
-        const entry = `[line ${i + 1}] ${lines[i].slice(0, 140)}`;
-        if (
-          diagnosticLines.length > 0 &&
-          diagnosticChars + diagHeaderFooterChars + entry.length + 1 > maxDiagnosticBudget
-        ) {
+        const remainingForEntry =
+          maxDiagnosticBudget - diagHeaderFooterChars - diagnosticChars - 1;
+        if (remainingForEntry < 24) break;
+        const prefix = `[line ${i + 1}] `;
+        const maxSnippetLen = Math.min(140, Math.max(12, remainingForEntry - prefix.length));
+        const entry = `${prefix}${lines[i].slice(0, maxSnippetLen)}`;
+        if (diagnosticChars + diagHeaderFooterChars + entry.length + 1 > maxDiagnosticBudget) {
           break;
         }
         diagnosticLines.push(entry);
@@ -191,7 +201,7 @@ export function truncateCliOutput(
     }
   }
 
-  const diagOverhead = diagnosticLines.length > 0 ? diagnosticChars + 95 : 0;
+  const diagOverhead = diagnosticLines.length > 0 ? diagnosticChars + diagHeaderFooterChars : 0;
   const usableChars = Math.max(60, baseUsableChars - diagOverhead);
   const headBudgetChars = Math.floor(usableChars * headRatio);
   const tailBudgetChars = usableChars - headBudgetChars;
@@ -199,6 +209,7 @@ export function truncateCliOutput(
   const headLines: string[] = [];
   let headChars = 0;
   let headIndex = 0;
+  let wasLineSliced = false;
 
   while (headIndex < lines.length && headChars + lines[headIndex].length + 1 <= headBudgetChars) {
     headLines.push(lines[headIndex]);
@@ -208,6 +219,7 @@ export function truncateCliOutput(
 
   // Ensure at least the first line (e.g. table header or single giant line) is kept
   if (headLines.length === 0 && lines.length > 0) {
+    if (lines[0].length > headBudgetChars) wasLineSliced = true;
     headLines.push(lines[0].slice(0, headBudgetChars));
     headIndex = 1;
   }
@@ -228,21 +240,25 @@ export function truncateCliOutput(
   // If tail is empty because the last line itself exceeded tailBudgetChars (including single-line inputs)
   if (tailLines.length === 0 && tailBudgetChars >= 16) {
     if (tailIndex >= headIndex) {
+      if (lines[tailIndex].length > tailBudgetChars) wasLineSliced = true;
       tailLines.push(lines[tailIndex].slice(-tailBudgetChars));
       tailIndex--;
     } else if (lines.length === 1 && lines[0].length > headBudgetChars) {
+      wasLineSliced = true;
       tailLines.push(lines[0].slice(-tailBudgetChars));
     }
   }
 
   const omittedLines = Math.max(0, tailIndex - headIndex + 1);
   const omittedCharsNote =
-    omittedLines === 0 && lines.length === 1
-      ? `omitted middle of 1 long line`
+    omittedLines === 0 && wasLineSliced
+      ? lines.length === 1
+        ? 'omitted middle of 1 long line'
+        : 'omitted middle of long line(s)'
       : `omitted ${omittedLines} lines`;
   const middleSummaryParts: string[] = [
     `... [mcp-forge Context Guard: ${omittedCharsNote} (${
-      Math.max(1, originalEstimatedTokens - options.maxTokens)
+      Math.max(1, originalEstimatedTokens - safeMaxTokens)
     }+ excess tokens) | format=${detectedFormat}] ...`
   ];
 
