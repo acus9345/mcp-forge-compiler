@@ -9,7 +9,7 @@ If you want an MCP client (Claude Desktop, Cursor, etc.) to use a local CLI tool
 1. Hand-writing JSON Schema wrappers for every flag and subcommand.
 2. Giving the model a raw `bash` tool and hoping it doesn't run `git reset --hard`, read `~/.ssh/id_rsa`, or dump 40,000 lines of log output into the context window.
 
-`mcp-forge` parses `<binary> --help` on startup, exposes a typed MCP tool over stdio, runs commands through `execFile` (no shell interpolation), blocks risky flags/paths, and trims oversized output before returning it to the client.
+`mcp-forge` parses `<binary> --help` on startup, exposes a typed MCP tool over stdio, runs commands without a shell, blocks risky flags/paths, and trims oversized output before returning it to the client.
 
 ## Usage
 

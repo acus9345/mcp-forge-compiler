@@ -9,6 +9,8 @@ export interface ParsedCliOption {
   shortFlag?: string;
   /** Value placeholder if the option accepts an argument (e.g. "<FILE>", "NUM", "FORMAT") */
   argName?: string;
+  /** The help text writes the value as `--flag=VALUE` or `--flag[=VALUE]`, so it has to be attached with "=" */
+  valueAfterEquals?: boolean;
   /** Inferred JSON Schema primitive type */
   type: CliOptionType;
   /** Enum choices if detected in help description or placeholder */
@@ -45,7 +47,7 @@ export interface McpJsonSchemaProperty {
   description: string;
   default?: string | number | boolean;
   enum?: string[];
-  items?: { type: string };
+  items?: { type: string; enum?: string[] };
 }
 
 export interface McpToolDefinition {

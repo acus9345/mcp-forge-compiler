@@ -11,6 +11,7 @@ import {
   introspectLocalBinary,
   McpForgeServer,
   parseCliHelp,
+  scrubSecretsFromText,
   truncateCliOutput
 } from '../src/index.js';
 
@@ -573,4 +574,83 @@ test('introspectLocalBinary parses live node --help including =... flags', async
   const spec = await introspectLocalBinary(process.execPath);
   assert.ok(spec.options.some((o) => o.name === 'eval'), 'Expected live node --help to include --eval');
   assert.ok(spec.options.some((o) => o.name === 'check'), 'Expected live node --help to include --check');
+});
+
+test('options documented as --flag=VALUE or --flag[=VALUE] get their value attached', () => {
+  const spec = parseCliHelp(
+    'grep',
+    [
+      'Usage: grep [OPTION]... PATTERNS [FILE]...',
+      '  -m, --max-count=NUM       stop after NUM selected lines',
+      '      --color[=WHEN]        use markers; WHEN is always, never or auto',
+      '      --include=GLOB...     search only files that match GLOB',
+      '  -e, --regexp <PATTERN>    use PATTERN for matching'
+    ].join('\n')
+  );
+  const argv = buildArgvFromToolInput(spec, {
+    max_count: 5,
+    color: 'always',
+    include: ['*.ts', '*.js'],
+    regexp: 'TODO',
+    positional_args: ['src']
+  });
+  assert.deepEqual(argv, [
+    '--max-count=5',
+    '--color=always',
+    '--include=*.ts',
+    '--include=*.js',
+    '--regexp',
+    'TODO',
+    'src'
+  ]);
+  // The firewall still sees paths in attached values.
+  assert.equal(auditCommandExecution('grep', ['--file=/etc/shadow']).status, 'block');
+});
+
+test('choices of a repeatable option apply to its items, not to the array', () => {
+  const spec = parseCliHelp('t', 'Options:\n  -t, --type <TYPE>...  Only these types [possible values: py, js]\n');
+  const type = compileToMcpTools(spec)[0].inputSchema.properties.type;
+  assert.equal(type.type, 'array');
+  assert.equal(type.enum, undefined);
+  assert.deepEqual(type.items, { type: 'string', enum: ['py', 'js'] });
+});
+
+test('a tool that reads stdin gets end of file instead of waiting for the timeout', async () => {
+  const server = new McpForgeServer({ specs: [parseCliHelp(process.execPath, '')], timeoutMs: 8000 });
+  const call = (script: string) =>
+    server.handleRequest({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: server.getTools()[0].name, arguments: { positional_args: ['-p', script] } }
+    });
+  const start = Date.now();
+  const res = (await call("require('fs').readFileSync(0).length")) as { result: { isError: boolean; content: Array<{ text: string }> } };
+  assert.equal(res.result.isError, false, res.result.content[0].text);
+  assert.equal(res.result.content[0].text.trim(), '0');
+  assert.ok(Date.now() - start < 6000);
+
+  const failed = (await call('process.exit(3)')) as { result: { isError: boolean; content: Array<{ text: string }> } };
+  assert.equal(failed.result.isError, true);
+  assert.match(failed.result.content[0].text, /exit code 3/);
+
+  const slow = new McpForgeServer({ specs: [parseCliHelp(process.execPath, '')], timeoutMs: 300 });
+  const timedOut = (await slow.handleRequest({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: slow.getTools()[0].name, arguments: { positional_args: ['-e', 'setInterval(Date, 1000)'] } }
+  })) as { result: { isError: boolean; content: Array<{ text: string }> } };
+  assert.equal(timedOut.result.isError, true);
+  assert.match(timedOut.result.content[0].text, /timed out after 300 ms/);
+});
+
+test('scrubSecretsFromText masks quoted JSON keys', () => {
+  const { scrubbedText, redactedCount } = scrubSecretsFromText(
+    '{"password": "hunter2hunter2", "api_key":"abcdefghijklmnop1234", "tokens": 1200, "secretName": "db-credentials-prod"}'
+  );
+  assert.equal(redactedCount, 2);
+  assert.doesNotMatch(scrubbedText, /hunter2|abcdefghijklmnop/);
+  assert.equal(JSON.parse(scrubbedText).secretName, 'db-credentials-prod');
+  assert.doesNotMatch(scrubSecretsFromText('aws_secret_access_key = wJalrXUtnFEMI/K7MDENG').scrubbedText, /wJalr/);
 });

@@ -1,6 +1,5 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import readline from 'node:readline';
-import { promisify } from 'node:util';
 import {
   auditCommandExecution,
   createSanitizedEnv
@@ -18,7 +17,53 @@ import {
   TruncatorOptions
 } from './types.js';
 
-const execFileAsync = promisify(execFile);
+const MAX_OUTPUT_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Runs a binary without a shell and collects its output. Unlike `execFile`, stdin is the null device instead of
+ * a pipe that never closes: `rg PATTERN`, `cat` and similar tools read a piped stdin and would wait until the timeout.
+ */
+function runBinary(
+  file: string,
+  args: string[],
+  options: { timeoutMs: number; cwd?: string }
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(file, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: createSanitizedEnv(),
+      ...(options.cwd ? { cwd: options.cwd } : {})
+    });
+    const output = { stdout: '', stderr: '' };
+    let bytes = 0;
+    let stopReason: string | undefined;
+    const stop = (reason: string) => {
+      if (stopReason) return;
+      stopReason = reason;
+      // A grandchild can keep the pipes open after the child is gone.
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.kill();
+    };
+    const timer = setTimeout(() => stop(`timed out after ${options.timeoutMs} ms`), options.timeoutMs);
+    for (const name of ['stdout', 'stderr'] as const) {
+      child[name].setEncoding('utf8').on('data', (chunk: string) => {
+        output[name] += chunk;
+        bytes += Buffer.byteLength(chunk);
+        if (bytes > MAX_OUTPUT_BYTES) stop(`output exceeded ${MAX_OUTPUT_BYTES} bytes`);
+      });
+    }
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(Object.assign(err, output));
+    });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      if (code === 0 && !stopReason) resolve(output);
+      else reject(Object.assign(new Error(stopReason ?? (signal ? `killed by ${signal}` : `exit code ${code}`)), output));
+    });
+  });
+}
 
 export interface McpServerConfig {
   specs: ParsedCliSpec[];
@@ -50,10 +95,7 @@ export interface JsonRpcResponse {
  */
 export async function introspectLocalBinary(binaryName: string): Promise<ParsedCliSpec> {
   try {
-    const { stdout, stderr } = await execFileAsync(binaryName, ['--help'], {
-      timeout: 5000,
-      env: createSanitizedEnv()
-    });
+    const { stdout, stderr } = await runBinary(binaryName, ['--help'], { timeoutMs: 5000 });
     const combined = [stdout, stderr].filter(Boolean).join('\n').trim();
     return parseCliHelp(binaryName, combined);
   } catch (err: unknown) {
@@ -248,12 +290,10 @@ export class McpForgeServer {
             };
           }
 
-          // Execute safely via execFile (no shell interpolation)
+          // Execute safely via spawn (no shell interpolation)
           try {
-            const { stdout, stderr } = await execFileAsync(spec.binaryName, argv, {
-              timeout: this.timeoutMs,
-              maxBuffer: 10 * 1024 * 1024,
-              env: createSanitizedEnv(),
+            const { stdout, stderr } = await runBinary(spec.binaryName, argv, {
+              timeoutMs: this.timeoutMs,
               ...(this.firewallPolicy.allowedWorkingDir
                 ? { cwd: this.firewallPolicy.allowedWorkingDir }
                 : {})
@@ -286,7 +326,6 @@ export class McpForgeServer {
             const errObj = execErr as {
               stdout?: string;
               stderr?: string;
-              code?: number;
               message?: string;
             };
             const rawErrOut = [errObj.stdout, errObj.stderr, errObj.message]

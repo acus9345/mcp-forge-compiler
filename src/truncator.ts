@@ -23,7 +23,7 @@ const SECRET_REDACTION_PATTERNS: Array<{ name: string; regex: RegExp }> = [
   },
   {
     name: 'Generic Secret Assignment',
-    regex: /((?:api[-_]?key|apikey|client[-_]?secret|secret|password|(?:access[-_]?|auth[-_]?|refresh[-_]?)?token)\s*[:=]\s*["']?)([A-Za-z0-9._~+/-]{12,}=*)(["']?)/gi
+    regex: /((?:api[-_]?key|apikey|client[-_]?secret|secret(?:[-_]?access[-_]?key)?|password|(?:access[-_]?|auth[-_]?|refresh[-_]?)?token)["']?\s*[:=]\s*["']?)([A-Za-z0-9._~+/-]{12,}=*)(["']?)/gi
   }
 ];
 

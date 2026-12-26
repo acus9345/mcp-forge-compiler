@@ -186,7 +186,8 @@ export function parseCliHelp(binaryName: string, helpText: string): ParsedCliSpe
     const argName = rawArg?.startsWith('[=')
       ? rawArg.slice(2, -1).trim()
       : rawArg;
-    return { shortFlag, longFlag, argName };
+    const valueAfterEquals = Boolean(longFlag && (m[5] || m[7]));
+    return { shortFlag, longFlag, argName, valueAfterEquals };
   };
 
   const resolveOptionKey = (longFlag?: string, shortFlag?: string, argName?: string): string => {
@@ -264,7 +265,7 @@ export function parseCliHelp(binaryName: string, helpText: string): ParsedCliSpe
     // Try matching an option line anywhere (many tools don't have explicit OPTIONS: headers)
     const optMatch = rawLine.match(optionLineRegex);
     if (optMatch) {
-      const { shortFlag, longFlag, argName } = extractOptionParts(optMatch);
+      const { shortFlag, longFlag, argName, valueAfterEquals } = extractOptionParts(optMatch);
       let desc = optMatch[8].trim().replace(/^:\s*/, '');
       const descStartCol = rawLine.indexOf(optMatch[8]);
       const minContIndent = Math.max(6, Math.min(descStartCol, 14));
@@ -294,6 +295,7 @@ export function parseCliHelp(binaryName: string, helpText: string): ParsedCliSpe
           longFlag,
           shortFlag,
           argName,
+          ...(valueAfterEquals ? { valueAfterEquals } : {}),
           type: inferred.type,
           enumValues: inferred.enumValues,
           defaultValue: inferred.defaultValue,
@@ -308,7 +310,7 @@ export function parseCliHelp(binaryName: string, helpText: string): ParsedCliSpe
     // Multi-line option where description is on the next line (common in clap / cargo / ripgrep / node)
     const headerOnlyMatch = rawLine.match(optionHeaderOnlyRegex);
     if (headerOnlyMatch && i + 1 < lines.length && /^\s{6,}\S/.test(lines[i + 1])) {
-      const { shortFlag, longFlag, argName } = extractOptionParts(headerOnlyMatch);
+      const { shortFlag, longFlag, argName, valueAfterEquals } = extractOptionParts(headerOnlyMatch);
       let desc = lines[i + 1].trim();
       i++;
       while (
@@ -328,6 +330,7 @@ export function parseCliHelp(binaryName: string, helpText: string): ParsedCliSpe
           longFlag,
           shortFlag,
           argName,
+          ...(valueAfterEquals ? { valueAfterEquals } : {}),
           type: inferred.type,
           enumValues: inferred.enumValues,
           defaultValue: inferred.defaultValue,
@@ -445,14 +448,16 @@ export function compileToMcpTools(spec: ParsedCliSpec): McpToolDefinition[] {
       description: `${opt.description} (CLI flag: ${flagLabel})${riskTag}`
     };
 
-    if (opt.enumValues && opt.enumValues.length > 0) {
-      prop.enum = opt.enumValues;
+    const enumValues = opt.enumValues && opt.enumValues.length > 0 ? opt.enumValues : undefined;
+    if (enumValues && opt.type !== 'array') {
+      prop.enum = enumValues;
     }
     if (opt.defaultValue !== undefined) {
       prop.default = opt.defaultValue;
     }
     if (opt.type === 'array') {
-      prop.items = { type: 'string' };
+      // The choices apply to each item; on the array itself no value would be valid.
+      prop.items = { type: 'string', ...(enumValues ? { enum: enumValues } : {}) };
     }
 
     properties[propKey] = prop;
@@ -523,6 +528,9 @@ export function buildArgvFromToolInput(
 
     const flag = opt.longFlag || opt.shortFlag;
     if (!flag) continue;
+    // `grep --color always` would take "always" as the pattern; only `--color=always` sets the option.
+    const withValue = (value: unknown): string[] =>
+      opt.valueAfterEquals ? [`${flag}=${String(value)}`] : [flag, String(value)];
 
     if (opt.type === 'boolean') {
       if (val === true) {
@@ -531,11 +539,11 @@ export function buildArgvFromToolInput(
     } else if (opt.type === 'array' && Array.isArray(val)) {
       for (const item of val) {
         if (item !== undefined && item !== null) {
-          argv.push(flag, String(item));
+          argv.push(...withValue(item));
         }
       }
     } else {
-      argv.push(flag, String(val));
+      argv.push(...withValue(val));
     }
   }
 
